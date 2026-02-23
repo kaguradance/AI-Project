@@ -1,0 +1,13 @@
+# pip install -r requirements.txt
+# uv pip install -r requirements.txt
+# uv pip install streamlit
+streamlit 
+joblib 
+pandas 
+numpy 
+scipy 
+scikit-learn
+pythainlp 
+emoji 
+beautifulsoup4 
+xgboost
