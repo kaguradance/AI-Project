@@ -1,187 +1,190 @@
+import re
 import json
 import pandas as pd
-import re
-import html
 import joblib
+import unicodedata
+from bs4 import BeautifulSoup
+import emoji
 import numpy as np
+
+# NLP Libraries
 from pythainlp.tokenize import word_tokenize
-from sklearn.base import BaseEstimator, TransformerMixin
+from pythainlp.corpus import thai_stopwords
+
+# Sklearn
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
 from sklearn.svm import LinearSVC
-from sklearn.naive_bayes import MultinomialNB
-from sklearn.calibration import CalibratedClassifierCV
+from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import StackingClassifier
-from sklearn.pipeline import Pipeline, FeatureUnion
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import classification_report, accuracy_score
-from sklearn.preprocessing import MinMaxScaler
+from scipy.sparse import hstack
 
-# ==========================================
-# 1. Custom Feature Extractor (ส่วนสร้างสรรค์: ดึงค่า Emoji และสัญลักษณ์)
-# ==========================================
-class HandcraftedFeatureExtractor(BaseEstimator, TransformerMixin):
-    def __init__(self):
-        # นิยาม Emoji ที่เจอบ่อย (เพิ่มลดได้ตามใจชอบ)
-        self.pos_emojis = set(['😂', '🤣', '😍', '🥰', '😘', '😊', '😁', '👍', '❤', '💖', '🎉', '👏', '🙏'])
-        self.neg_emojis = set(['😭', '😢', '😡', '😠', '🤬', '👎', '💔', '🙄', '😤', 'เบื่อ', 'เศร้า', 'แย่'])
-        
-    def fit(self, X, y=None):
-        return self
-    
-    def transform(self, X):
-        features = []
-        for text in X:
-            if not isinstance(text, str):
-                features.append([0, 0, 0, 0])
-                continue
-                
-            # 1. นับ Emoji บวก/ลบ
-            pos_count = sum(1 for char in text if char in self.pos_emojis)
-            neg_count = sum(1 for char in text if char in self.neg_emojis)
+from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay
+import matplotlib.pyplot as plt
 
-            repeat_char = len(re.findall(r'(.)\1{2,}', text))
-            repeat_word = len(re.findall(r'\b(\w+)\s+\1\b', text))
-            
-            # 2. นับเครื่องหมายตกใจ/คำถาม (บ่งบอกความรุนแรงของอารมณ์)
-            exclamation_count = text.count('!')
-            question_count = text.count('?')
-            
-            # 3. ความยาวข้อความ (บางทีบ่นยาวๆ = ลบ, สั้นๆ = บวก)
-            length = len(text)
-            
-            features.append([pos_count, neg_count, exclamation_count, length, repeat_char,
-    repeat_word])
-            
-        # ใช้ MinMaxScaler ปรับค่าให้อยู่ช่วง 0-1 เพื่อไม่ให้ค่ามันกระโดดไปกวน TF-IDF
-        scaler = MinMaxScaler()
-        return scaler.fit_transform(np.array(features))
+# XGBoost
+from xgboost import XGBClassifier
 
-# ==========================================
-# 2. Cleaning & Processing
-# ==========================================
-def clean_text_for_tfidf(text):
-    if not isinstance(text, str):
-        return ""
-    text = html.unescape(text)
-    text = re.sub(r'<[^>]*>', '', text)
-    text = re.sub(r'http\S+|www\S+', '', text)
-    # ลบ Emoji ออกจากส่วน Text เพราะเราดึงไปใช้ใน Feature แยกแล้ว
-    text = re.sub(r'[^\u0E00-\u0E7Fa-zA-Z0-9\s]', ' ', text) 
-    text = re.sub(r'\s+', ' ', text).strip()
-    return text
+thai_stops = thai_stopwords()
 
-def process_thai_text(text):
-    text = clean_text_for_tfidf(text)
-    words = word_tokenize(text, engine='newmm', keep_whitespace=False)
-    words = [w for w in words if len(w) > 1]
-    return " ".join(words)
+def clean_text(text):
+    text = str(text)
 
-def identity_tokenizer(text):
-    return text.split()
+    text = unicodedata.normalize("NFC", text)
+    text = BeautifulSoup(text, "html.parser").get_text(separator=" ")
 
-# ==========================================
-# 3. Load Data
-# ==========================================
-print("Loading data...")
-with open('train_sentiment.json', 'r', encoding='utf-8') as f:
+    # Emoji → text
+    text = emoji.demojize(text)
+    text = text.replace(":", " ")
+
+    text = re.sub(r"http\S+", "", text)
+    text = re.sub(r"#\w+", "", text)
+    text = re.sub(r"@\w+", "", text)
+    text = re.sub(r"photo via [a-zA-Z0-9 ]+", "", text, flags=re.IGNORECASE)
+
+    text = re.sub(r"[^\u0E00-\u0E7Fa-zA-Z0-9 ]", " ", text)
+
+    tokens = word_tokenize(text, engine="newmm", keep_whitespace=False)
+    tokens = [w for w in tokens if w not in thai_stops and len(w) > 1]
+
+    return " ".join(tokens)
+
+with open("train_sentiment.json", encoding="utf-8") as f:
     data = json.load(f)
 
-df_text = pd.DataFrame.from_dict(data['text'], orient='index', columns=['text'])
-df_label = pd.DataFrame.from_dict(data['sentiment'], orient='index', columns=['sentiment'])
-df = df_text.join(df_label).dropna()
+df = pd.DataFrame(data)
+df["text"] = df["text"].apply(clean_text)
 
-# เก็บ Text ดิบไว้ใช้ดึง Emoji (df['text'])
-# เก็บ Text ที่ Process แล้วไว้ทำ TF-IDF (df['processed_text'])
-print("Preprocessing...")
-df['processed_text'] = df['text'].apply(process_thai_text)
-df = df[df['processed_text'] != ""]
+X_text = df["text"]
+y = df["sentiment"]
 
-# Split Data (ส่งทั้งก้อนไป เดี๋ยว Pipeline เลือกเอง)
-# เราต้องการส่ง 'text' ดิบๆ เข้าไปใน Pipeline แต่ Pipeline ของ sklearn รับได้แค่ 1 column
-# เราจึงต้องเลือกส่ง 'text' ดิบเข้าไป แล้วให้ TF-IDF cleaning ข้างในเองอีกที หรือส่ง processed
-# เพื่อความง่ายและสร้างสรรค์: เราจะสร้าง FeatureUnion ที่รับ 'text' ดิบ
-X_train, X_test, y_train, y_test = train_test_split(df['text'], df['sentiment'], test_size=0.15, random_state=42)
-
-# ==========================================
-# 4. Building Creative Pipeline
-# ==========================================
-# ส่วนจัดการ Text สำหรับ TF-IDF (ต้อง clean ในนี้)
-class TextSelector(BaseEstimator, TransformerMixin):
-    def fit(self, X, y=None): return self
-    def transform(self, X):
-        return [process_thai_text(t) for t in X]
-
-# รวมร่าง Features: (TF-IDF คำ) + (TF-IDF ตัวอักษร) + (Emoji/Symbol Counts)
-combined_features = FeatureUnion([
-    # 1. TF-IDF ระดับคำ (Word N-grams)
-    ("word_tfidf", Pipeline([
-        ('selector', TextSelector()),
-        ('tfidf', TfidfVectorizer(tokenizer=identity_tokenizer, ngram_range=(1, 2), min_df=3, max_df=0.9, sublinear_tf=True))
-    ])),
-    
-    # 2. TF-IDF ระดับตัวอักษร (Char N-grams) จับคำผิด/คำวัยรุ่น
-    ("char_tfidf", Pipeline([
-        ('selector', TextSelector()),
-        ('tfidf', TfidfVectorizer(analyzer='char_wb', ngram_range=(3, 5), min_df=5, max_df=0.9, sublinear_tf=True))
-    ])),
-    
-    # 3. Handcrafted Features (Emoji & Symbols) -> ส่วนสร้างสรรค์ ⭐
-    ("handcrafted", HandcraftedFeatureExtractor())
-])
-
-# ใช้ Stacking Classifier (ซับซ้อนกว่า Voting)
-# Level 0: SVM, Naive Bayes
-# Level 1 (Final): Logistic Regression ตัดสินใจจากความเห็นของ Level 0
-estimators = [
-    ('svm', CalibratedClassifierCV(
-        LinearSVC(C=1.0, dual=False), cv=3
-    )),
-    ('nb', MultinomialNB(alpha=0.5)),
-    ('lr_base', LogisticRegression(
-        max_iter=1000,
-        C=0.7,
-        class_weight="balanced"
-    ))
-]
-
-
-final_estimator = LogisticRegression(
-    solver='lbfgs',   # ✅ รองรับ multiclass
-    max_iter=1500,
-    C=3.0,
-    # class_weight={
-    #     0: 1.0,   # negative
-    #     1: 1.2,   # neutral ⭐
-    #     2: 1.0    # positive
-    # }
+X_train_text, X_test_text, y_train, y_test = train_test_split(
+    X_text,
+    y,
+    test_size=0.20,
+    random_state=42,
+    stratify=y
 )
 
-stacking_clf = StackingClassifier(
-    estimators=estimators,
-    final_estimator=final_estimator,
-    cv=5, 
-    stack_method="predict_proba" # ⭐ สำคัญมาก
+
+word_vec = TfidfVectorizer(
+    ngram_range=(1, 2),
+    max_features=50000,
+    sublinear_tf=True
 )
 
-creative_pipeline = Pipeline([
-    ('features', combined_features),
-    ('classifier', stacking_clf)
-])
+char_vec = TfidfVectorizer(
+    analyzer="char",
+    ngram_range=(3, 5),
+    max_features=30000
+)
 
-# ==========================================
-# 5. Train & Eval
-# ==========================================
-print("Training Creative Model... (อาจใช้เวลา 2-3 นาที)")
-creative_pipeline.fit(X_train, y_train)
+Xw_train = word_vec.fit_transform(X_train_text)
+Xc_train = char_vec.fit_transform(X_train_text)
+X_train = hstack([Xw_train, Xc_train])
 
-print("Evaluating...")
-y_pred = creative_pipeline.predict(X_test)
+Xw_test = word_vec.transform(X_test_text)
+Xc_test = char_vec.transform(X_test_text)
+X_test = hstack([Xw_test, Xc_test])
 
-print("\n=== Classification Report (Creative Mode) ===")
+svm = LinearSVC(C=1.0, class_weight="balanced", random_state=42)
+lr = LogisticRegression(max_iter=1000, class_weight="balanced", C=2.0)
+
+xgb = XGBClassifier(
+    eval_metric="logloss",
+    random_state=42,
+    n_estimators=200,
+    max_depth=6,
+    learning_rate=0.1
+)
+
+stack_model = StackingClassifier(
+    estimators=[
+        ("svm", svm),
+        ("lr", lr),
+        ("xgb", xgb)
+    ],
+    final_estimator=LogisticRegression(),
+    cv=5,
+    n_jobs=-1
+)
+
+print("🚀 Training Model...")
+stack_model.fit(X_train, y_train)
+
+y_pred = stack_model.predict(X_test)
+
+print("Accuracy:", accuracy_score(y_test, y_pred))
 print(classification_report(y_test, y_pred))
-print(f"Accuracy: {accuracy_score(y_test, y_pred):.4f}")
 
-# Save
-joblib.dump(creative_pipeline, 'creative_sentiment_model.pkl')
-print("Saved!")
+def plot_confusion_matrix(
+    y_true,
+    y_pred,
+    model,
+    title,
+    normalize=True,
+    figsize=(6, 5),
+    cmap="Blues",
+    save_path=None
+):
+
+    labels = model.classes_
+
+    cm = confusion_matrix(
+        y_true,
+        y_pred,
+        labels=labels,
+        normalize="true" if normalize else None
+    )
+
+    fig, ax = plt.subplots(figsize=figsize)
+    im = ax.imshow(cm, cmap=cmap)
+    fig.colorbar(im, ax=ax)
+
+    ax.set_xticks(np.arange(len(labels)))
+    ax.set_yticks(np.arange(len(labels)))
+    ax.set_xticklabels(labels)
+    ax.set_yticklabels(labels)
+
+    ax.set_xlabel("Predicted label")
+    ax.set_ylabel("True label")
+    ax.set_title(title)
+
+    fmt = ".2f" if normalize else "d"
+    thresh = cm.max() / 2.0
+
+    for i in range(len(labels)):
+        for j in range(len(labels)):
+            ax.text(
+                j,
+                i,
+                format(cm[i, j], fmt),
+                ha="center",
+                va="center",
+                color="white" if cm[i, j] > thresh else "black"
+            )
+
+    plt.tight_layout()
+
+    if save_path is not None:
+        plt.savefig(save_path, dpi=300, bbox_inches="tight")
+
+    plt.show()
+
+plot_confusion_matrix(
+    y_test,
+    y_pred,
+    model=stack_model,
+    title="Normalized Confusion Matrix (Test)",
+    normalize=True,
+    save_path="confusion_matrix_test.png"
+)
+
+joblib.dump({
+    "model": stack_model,
+    "word_vec": word_vec,
+    "char_vec": char_vec
+}, "sentiment_bundle5.pkl")
+
+print("✅ Training completed and all components saved")

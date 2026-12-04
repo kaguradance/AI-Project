@@ -19,30 +19,26 @@ thai_stops = thai_stopwords()
 
 def clean_text(text):
     text = str(text)
-
-    # emoji -> text
-    text = emoji.demojize(text).replace(":", " ")
-
     text = unicodedata.normalize("NFC", text)
     text = BeautifulSoup(text, "html.parser").get_text(separator=" ")
-
+    text = emoji.demojize(text)
+    text = text.replace(":", " ")
     text = re.sub(r"http\S+", "", text)
     text = re.sub(r"#\w+", "", text)
     text = re.sub(r"@\w+", "", text)
-    text = re.sub(r"photo via [a-zA-Z0-9 ]+", "", text, flags=re.I)
+    text = re.sub(r"photo via [a-zA-Z0-9 ]+", "", text, flags=re.IGNORECASE)
     text = re.sub(r"[^\u0E00-\u0E7Fa-zA-Z0-9 ]", " ", text)
 
     tokens = word_tokenize(text, engine="newmm", keep_whitespace=False)
     tokens = [w for w in tokens if w not in thai_stops and len(w) > 1]
 
     return " ".join(tokens)
-
 # ==========================================
 # 2. Load Model Bundle
 # ==========================================
 @st.cache_resource
 def load_model():
-    bundle = joblib.load("sentiment_bundle3.pkl")
+    bundle = joblib.load("sentiment_bundle4.pkl")
     model = bundle["model"]
     word_vec = bundle["word_vec"]
     char_vec = bundle["char_vec"]
